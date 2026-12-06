@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid72119",
+  "B": "/home/dev/feedback/uid72119",
+  "sha": "f71e941b0cb84619579575e3399de0682c8a9c68",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "memononen",
+    "repo": "nanovg",
+    "sha": "f71e941b0cb84619579575e3399de0682c8a9c68"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "nanovg",
+    "cloneUrl": "https://github.com/RobertaWilde/nanovg.git"
+  },
+  "at": "2026-12-06T19:56:16.201Z"
+}

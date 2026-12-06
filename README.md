@@ -46,18 +46,23 @@ nvgFill(vg);
 
 Calling `nvgBeginPath()` will clear any existing paths and start drawing from blank slate. There are number of number of functions to define the path to draw, such as rectangle, rounded rectangle and ellipse, or you can use the common moveTo, lineTo, bezierTo and arcTo API to compose the paths step by step.
 
-## Understanding Composite Paths
+## Understanding Composite Paths and Fill Rules
 
-Because of the way the rendering backend is build in NanoVG, drawing a composite path, that is path consisting from multiple paths defining holes and fills, is a bit more involved. NanoVG uses even-odd filling rule and by default the paths are wound in counter clockwise order. Keep that in mind when drawing using the low level draw API. In order to wind one of the predefined shapes as a hole, you should call `nvgPathWinding(vg, NVG_HOLE)`, or `nvgPathWinding(vg, NVG_CW)` _after_ defining the path.
+NanoVG exposes both non-zero and even-odd filling. Non-zero is the default, so existing paths keep their behavior. Call `nvgFillRule(vg, NVG_EVEN_ODD)` before `nvgFill()` to switch rules for the current path, or use `nvgFillWithRule()` to set and fill in one call. The fill rule is part of the saved/restored drawing state.
+
+Sub-paths are wound counter clockwise by default. Under non-zero, define a hole with the opposite winding by calling `nvgPathWinding(vg, NVG_CW)` _after_ defining the sub-path. Even-odd ignores direction and alternates filled and unfilled regions at every crossing.
 
 ``` C
 nvgBeginPath(vg);
 nvgRect(vg, 100,100, 120,30);
 nvgCircle(vg, 120,120, 5);
-nvgPathWinding(vg, NVG_HOLE);	// Mark circle as a hole.
+nvgPathWinding(vg, NVG_CW);		// Non-zero hole.
+nvgFillRule(vg, NVG_NONZERO);	// Or NVG_EVEN_ODD.
 nvgFillColor(vg, nvgRGBA(255,192,0,255));
 nvgFill(vg);
 ```
+
+Before fill geometry is generated, NanoVG records and normalizes each sub-path's requested winding, resolved direction, fill rule, self-intersection and zero-area state. `nvgPathRecords()` exposes those records. `nvgFillRuleContains()` tests a point under either rule, while `nvgFillRuleDiff()` and `nvgDebugDumpFillRuleDiff()` report where non-zero and even-odd results differ. This is useful for diagnosing self-intersecting artwork and nested paths.
 
 ## Rendering is wrong, what to do?
 

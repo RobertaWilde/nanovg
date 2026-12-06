@@ -74,6 +74,7 @@ enum NVGpointFlags
 struct NVGstate {
 	NVGcompositeOperationState compositeOperation;
 	int shapeAntiAlias;
+	int fillRule;
 	NVGpaint fill;
 	NVGpaint stroke;
 	float strokeWidth;
@@ -135,6 +136,7 @@ struct NVGcontext {
 	int fillTriCount;
 	int strokeTriCount;
 	int textTriCount;
+	int pathIndex;
 };
 
 static float nvg__sqrtf(float a) { return sqrtf(a); }
@@ -154,6 +156,11 @@ static float nvg__absf(float a) { return a >= 0.0f ? a : -a; }
 static float nvg__signf(float a) { return a >= 0.0f ? 1.0f : -1.0f; }
 static float nvg__clampf(float a, float mn, float mx) { return a < mn ? mn : (a > mx ? mx : a); }
 static float nvg__cross(float dx0, float dy0, float dx1, float dy1) { return dx1*dy0 - dx0*dy1; }
+
+static int nvg__validFillRule(int rule)
+{
+	return rule == NVG_EVEN_ODD ? NVG_EVEN_ODD : NVG_NONZERO;
+}
 
 static float nvg__normalize(float *x, float* y)
 {
@@ -653,6 +660,7 @@ void nvgReset(NVGcontext* ctx)
 	nvg__setPaintColor(&state->stroke, nvgRGBA(0,0,0,255));
 	state->compositeOperation = nvg__compositeOperationState(NVG_SOURCE_OVER);
 	state->shapeAntiAlias = 1;
+	state->fillRule = NVG_NONZERO;
 	state->strokeWidth = 1.0f;
 	state->miterLimit = 10.0f;
 	state->lineCap = NVG_BUTT;
@@ -1150,6 +1158,7 @@ static NVGpath* nvg__lastPath(NVGcontext* ctx)
 static void nvg__addPath(NVGcontext* ctx)
 {
 	NVGpath* path;
+	NVGstate* state = nvg__getState(ctx);
 	if (ctx->cache->npaths+1 > ctx->cache->cpaths) {
 		NVGpath* paths;
 		int cpaths = ctx->cache->npaths+1 + ctx->cache->cpaths/2;
@@ -1162,6 +1171,9 @@ static void nvg__addPath(NVGcontext* ctx)
 	memset(path, 0, sizeof(*path));
 	path->first = ctx->cache->npoints;
 	path->winding = NVG_CCW;
+	path->fillRule = nvg__validFillRule(state->fillRule);
+	path->pathIndex = ctx->pathIndex;
+	path->subpathIndex = ctx->cache->npaths;
 
 	ctx->cache->npaths++;
 }
@@ -1217,7 +1229,7 @@ static void nvg__pathWinding(NVGcontext* ctx, int winding)
 {
 	NVGpath* path = nvg__lastPath(ctx);
 	if (path == NULL) return;
-	path->winding = winding;
+	path->winding = (winding == NVG_CW) ? NVG_CW : NVG_CCW;
 }
 
 static float nvg__getAverageScale(float *t)
@@ -1274,6 +1286,128 @@ static void nvg__polyReverse(NVGpoint* pts, int npts)
 		i++;
 		j--;
 	}
+}
+
+typedef struct NVGsegmentRef {
+	float ax, ay, bx, by;
+	float minx, miny, maxx, maxy;
+	int a, b;
+} NVGsegmentRef;
+
+static double nvg__segmentOrient(float ax, float ay, float bx, float by, float cx, float cy)
+{
+	return (double)(bx - ax) * (double)(cy - ay) - (double)(by - ay) * (double)(cx - ax);
+}
+
+static int nvg__pointOnSegment(float ax, float ay, float bx, float by, float cx, float cy)
+{
+	return cx >= nvg__minf(ax, bx) && cx <= nvg__maxf(ax, bx) &&
+		   cy >= nvg__minf(ay, by) && cy <= nvg__maxf(ay, by);
+}
+
+static int nvg__segmentsIntersect(const NVGsegmentRef* sa, const NVGsegmentRef* sb)
+{
+	double o1 = nvg__segmentOrient(sa->ax, sa->ay, sa->bx, sa->by, sb->ax, sb->ay);
+	double o2 = nvg__segmentOrient(sa->ax, sa->ay, sa->bx, sa->by, sb->bx, sb->by);
+	double o3 = nvg__segmentOrient(sb->ax, sb->ay, sb->bx, sb->by, sa->ax, sa->ay);
+	double o4 = nvg__segmentOrient(sb->ax, sb->ay, sb->bx, sb->by, sa->bx, sa->by);
+
+	if (((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
+		((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))) return 1;
+	if (o1 == 0.0 && nvg__pointOnSegment(sa->ax, sa->ay, sa->bx, sa->by, sb->ax, sb->ay)) return 1;
+	if (o2 == 0.0 && nvg__pointOnSegment(sa->ax, sa->ay, sa->bx, sa->by, sb->bx, sb->by)) return 1;
+	if (o3 == 0.0 && nvg__pointOnSegment(sb->ax, sb->ay, sb->bx, sb->by, sa->ax, sa->ay)) return 1;
+	if (o4 == 0.0 && nvg__pointOnSegment(sb->ax, sb->ay, sb->bx, sb->by, sa->bx, sa->by)) return 1;
+	return 0;
+}
+
+static int nvg__segmentCmp(const void* pa, const void* pb)
+{
+	const NVGsegmentRef* a = (const NVGsegmentRef*)pa;
+	const NVGsegmentRef* b = (const NVGsegmentRef*)pb;
+	if (a->minx < b->minx) return -1;
+	if (a->minx > b->minx) return 1;
+	if (a->miny < b->miny) return -1;
+	if (a->miny > b->miny) return 1;
+	if (a->maxx < b->maxx) return -1;
+	if (a->maxx > b->maxx) return 1;
+	return 0;
+}
+
+static int nvg__pathSelfIntersects(NVGpoint* pts, int npts)
+{
+	enum { NVG_MAX_SEGMENT_TESTS = 262144 };
+	NVGsegmentRef* segs;
+	float ax, ay, bx, by;
+	int i, j, nsegs = 0, tests = 0;
+
+	if (npts < 4) return 0;
+	segs = (NVGsegmentRef*)malloc(sizeof(NVGsegmentRef) * npts);
+	if (segs == NULL) return 1;
+
+	for (i = 0; i < npts; i++) {
+		j = (i + 1) % npts;
+		ax = pts[i].x; ay = pts[i].y;
+		bx = pts[j].x; by = pts[j].y;
+		if (nvg__ptEquals(ax, ay, bx, by, 1e-6f)) continue;
+		segs[nsegs].ax = ax; segs[nsegs].ay = ay;
+		segs[nsegs].bx = bx; segs[nsegs].by = by;
+		segs[nsegs].minx = nvg__minf(ax, bx); segs[nsegs].maxx = nvg__maxf(ax, bx);
+		segs[nsegs].miny = nvg__minf(ay, by); segs[nsegs].maxy = nvg__maxf(ay, by);
+		segs[nsegs].a = i; segs[nsegs].b = j;
+		nsegs++;
+	}
+
+	if (nsegs < 4) {
+		free(segs);
+		return 0;
+	}
+
+	qsort(segs, nsegs, sizeof(NVGsegmentRef), nvg__segmentCmp);
+	for (i = 0; i < nsegs; i++) {
+		for (j = i + 1; j < nsegs && segs[j].minx <= segs[i].maxx; j++) {
+			NVGsegmentRef* a = &segs[i];
+			NVGsegmentRef* b = &segs[j];
+			if (a->a == b->a || a->a == b->b || a->b == b->a || a->b == b->b)
+				continue;
+			if (a->maxy < b->miny || b->maxy < a->miny)
+				continue;
+			tests++;
+			if (tests > NVG_MAX_SEGMENT_TESTS) {
+				free(segs);
+				return 1;
+			}
+			if (nvg__segmentsIntersect(a, b)) {
+				free(segs);
+				return 1;
+			}
+		}
+	}
+
+	free(segs);
+	return 0;
+}
+
+static int nvg__polyIsCollinear(NVGpoint* pts, int npts)
+{
+	int i;
+	float ax = 0.0f, ay = 0.0f, dx = 0.0f, dy = 0.0f;
+
+	if (npts < 3) return 1;
+	for (i = 1; i < npts && dx*dx + dy*dy < 1e-12f; i++) {
+		dx = pts[i].x - pts[0].x;
+		dy = pts[i].y - pts[0].y;
+	}
+	if (dx*dx + dy*dy < 1e-12f) return 1;
+
+	ax = pts[0].x;
+	ay = pts[0].y;
+	for (i = 1; i < npts; i++) {
+		double cross = (double)dx * (double)(pts[i].y - ay) - (double)dy * (double)(pts[i].x - ax);
+		if (nvg__absf((float)cross) > 1e-6f)
+			return 0;
+	}
+	return 1;
 }
 
 
@@ -1392,25 +1526,48 @@ static void nvg__flattenPaths(NVGcontext* ctx)
 	for (j = 0; j < cache->npaths; j++) {
 		path = &cache->paths[j];
 		pts = &cache->points[path->first];
+		path->direction = 0;
+		path->selfIntersect = 0;
+		path->degenerate = 0;
 
 		// If the first and last points are the same, remove the last, mark as closed path.
-		p0 = &pts[path->count-1];
-		p1 = &pts[0];
-		if (nvg__ptEquals(p0->x,p0->y, p1->x,p1->y, ctx->distTol)) {
-			path->count--;
+		if (path->count > 0) {
 			p0 = &pts[path->count-1];
-			path->closed = 1;
+			p1 = &pts[0];
+			if (nvg__ptEquals(p0->x,p0->y, p1->x,p1->y, ctx->distTol)) {
+				path->count--;
+				path->closed = 1;
+			}
 		}
 
-		// Enforce winding.
+		if (path->count <= 0)
+			continue;
+
 		if (path->count > 2) {
 			area = nvg__polyArea(pts, path->count);
+			if (area > 0.0f)
+				path->direction = NVG_CCW;
+			else if (area < 0.0f)
+				path->direction = NVG_CW;
+			else
+				path->direction = 0;
+
 			if (path->winding == NVG_CCW && area < 0.0f)
 				nvg__polyReverse(pts, path->count);
 			if (path->winding == NVG_CW && area > 0.0f)
 				nvg__polyReverse(pts, path->count);
+
+			path->selfIntersect = nvg__pathSelfIntersects(pts, path->count);
+			if (path->direction != 0)
+				path->direction = path->winding;
+			if (nvg__polyIsCollinear(pts, path->count))
+				path->degenerate = 1;
+		} else {
+			path->degenerate = 1;
 		}
 
+		p0 = &pts[path->count-1];
+		p1 = &pts[0];
 		for(i = 0; i < path->count; i++) {
 			// Calculate segment direction and length
 			p0->dx = p1->x - p0->x;
@@ -1668,12 +1825,19 @@ static void nvg__calculateJoins(NVGcontext* ctx, float w, int lineJoin, float mi
 	// Calculate which joins needs extra vertices to append, and gather vertex count.
 	for (i = 0; i < cache->npaths; i++) {
 		NVGpath* path = &cache->paths[i];
-		NVGpoint* pts = &cache->points[path->first];
-		NVGpoint* p0 = &pts[path->count-1];
-		NVGpoint* p1 = &pts[0];
+		NVGpoint* pts;
+		NVGpoint* p0;
+		NVGpoint* p1;
 		int nleft = 0;
 
 		path->nbevel = 0;
+		path->convex = 0;
+		if (path->count < 2)
+			continue;
+
+		pts = &cache->points[path->first];
+		p0 = &pts[path->count-1];
+		p1 = &pts[0];
 
 		for (j = 0; j < path->count; j++) {
 			float dlx0, dly0, dlx1, dly1, dmr2, cross, limit;
@@ -1722,7 +1886,7 @@ static void nvg__calculateJoins(NVGcontext* ctx, float w, int lineJoin, float mi
 			p0 = p1++;
 		}
 
-		path->convex = (nleft == path->count) ? 1 : 0;
+		path->convex = (nleft == path->count && !path->selfIntersect && !path->degenerate) ? 1 : 0;
 	}
 }
 
@@ -1779,6 +1943,11 @@ static int nvg__expandStroke(NVGcontext* ctx, float w, float fringe, int lineCap
 
 		path->fill = 0;
 		path->nfill = 0;
+		path->stroke = 0;
+		path->nstroke = 0;
+
+		if (path->count < 2)
+			continue;
 
 		// Calculate fringe or stroke
 		loop = (path->closed == 0) ? 0 : 1;
@@ -1884,6 +2053,14 @@ static int nvg__expandFill(NVGcontext* ctx, float w, int lineJoin, float miterLi
 		float rw, lw, woff;
 		float ru, lu;
 
+		path->fill = 0;
+		path->nfill = 0;
+		path->stroke = 0;
+		path->nstroke = 0;
+
+		if (path->degenerate || path->count < 3)
+			continue;
+
 		// Calculate shape vertices.
 		woff = 0.5f*aa;
 		dst = verts;
@@ -1975,6 +2152,7 @@ static int nvg__expandFill(NVGcontext* ctx, float w, int lineJoin, float miterLi
 // Draw
 void nvgBeginPath(NVGcontext* ctx)
 {
+	ctx->pathIndex++;
 	ctx->ncommands = 0;
 	nvg__clearPathCache(ctx);
 }
@@ -2074,6 +2252,28 @@ void nvgPathWinding(NVGcontext* ctx, int dir)
 {
 	float vals[] = { NVG_WINDING, (float)dir };
 	nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+}
+
+void nvgFillRule(NVGcontext* ctx, int rule)
+{
+	NVGstate* state = nvg__getState(ctx);
+	state->fillRule = nvg__validFillRule(rule);
+}
+
+void nvgSetFillRule(NVGcontext* ctx, int rule)
+{
+	nvgFillRule(ctx, rule);
+}
+
+int nvgCurrentFillRule(NVGcontext* ctx)
+{
+	NVGstate* state = nvg__getState(ctx);
+	return nvg__validFillRule(state->fillRule);
+}
+
+int nvgGetFillRule(NVGcontext* ctx)
+{
+	return nvgCurrentFillRule(ctx);
 }
 
 void nvgArc(NVGcontext* ctx, float cx, float cy, float r, float a0, float a1, int dir)
@@ -2212,7 +2412,12 @@ void nvgDebugDumpPathCache(NVGcontext* ctx)
 	printf("Dumping %d cached paths\n", ctx->cache->npaths);
 	for (i = 0; i < ctx->cache->npaths; i++) {
 		path = &ctx->cache->paths[i];
-		printf(" - Path %d\n", i);
+		printf(" - Path %d sub-path %d: winding=%s direction=%s rule=%s self-intersect=%d degenerate=%d\n",
+			   path->pathIndex, path->subpathIndex,
+			   path->winding == NVG_CW ? "cw" : "ccw",
+			   path->direction == NVG_CW ? "cw" : (path->direction == NVG_CCW ? "ccw" : "none"),
+			   path->fillRule == NVG_EVEN_ODD ? "even-odd" : "nonzero",
+			   path->selfIntersect, path->degenerate);
 		if (path->nfill) {
 			printf("   - fill: %d\n", path->nfill);
 			for (j = 0; j < path->nfill; j++)
@@ -2231,9 +2436,11 @@ void nvgFill(NVGcontext* ctx)
 	NVGstate* state = nvg__getState(ctx);
 	const NVGpath* path;
 	NVGpaint fillPaint = state->fill;
-	int i;
+	int i, rule = nvg__validFillRule(state->fillRule);
 
 	nvg__flattenPaths(ctx);
+	for (i = 0; i < ctx->cache->npaths; i++)
+		ctx->cache->paths[i].fillRule = rule;
 	if (ctx->params.edgeAntiAlias && state->shapeAntiAlias)
 		nvg__expandFill(ctx, ctx->fringeWidth, NVG_MITER, 2.4f);
 	else
@@ -2249,10 +2456,159 @@ void nvgFill(NVGcontext* ctx)
 	// Count triangles
 	for (i = 0; i < ctx->cache->npaths; i++) {
 		path = &ctx->cache->paths[i];
-		ctx->fillTriCount += path->nfill-2;
-		ctx->fillTriCount += path->nstroke-2;
-		ctx->drawCallCount += 2;
+		if (path->nfill > 2)
+			ctx->fillTriCount += path->nfill-2;
+		if (path->nstroke > 2)
+			ctx->fillTriCount += path->nstroke-2;
+		if (path->nfill > 0 || path->nstroke > 0)
+			ctx->drawCallCount += 2;
 	}
+}
+
+void nvgFillWithRule(NVGcontext* ctx, int rule)
+{
+	nvgFillRule(ctx, rule);
+	nvgFill(ctx);
+}
+
+static int nvg__pathCacheContains(const NVGpathCache* cache, float x, float y, int rule)
+{
+	int i, j;
+	int winding = 0;
+	int crossings = 0;
+
+	for (i = 0; i < cache->npaths; i++) {
+		const NVGpath* path = &cache->paths[i];
+		const NVGpoint* pts;
+		const NVGpoint* p0;
+		const NVGpoint* p1;
+
+		if (path->degenerate || path->count < 3)
+			continue;
+
+		pts = &cache->points[path->first];
+		p0 = &pts[path->count-1];
+		p1 = &pts[0];
+		for (j = 0; j < path->count; j++) {
+			if ((p0->y <= y && p1->y > y) || (p1->y <= y && p0->y > y)) {
+				float t = (y - p0->y) / (p1->y - p0->y);
+				float xcross = p0->x + t * (p1->x - p0->x);
+				if (xcross > x) {
+					crossings++;
+					winding += p1->y > p0->y ? 1 : -1;
+				}
+			}
+			p0 = p1++;
+		}
+	}
+
+	if (rule == NVG_EVEN_ODD)
+		return (crossings & 1) != 0;
+	return winding != 0;
+}
+
+int nvgFillRuleContains(NVGcontext* ctx, float x, float y, int rule)
+{
+	nvg__flattenPaths(ctx);
+	return nvg__pathCacheContains(ctx->cache, x, y, nvg__validFillRule(rule));
+}
+
+int nvgPathRecords(NVGcontext* ctx, NVGpathRecord* records, int maxRecords)
+{
+	NVGstate* state = nvg__getState(ctx);
+	int i, rule = nvg__validFillRule(state->fillRule);
+
+	nvg__flattenPaths(ctx);
+	for (i = 0; i < ctx->cache->npaths; i++)
+		ctx->cache->paths[i].fillRule = rule;
+
+	if (records != NULL && maxRecords > 0) {
+		int n = nvg__mini(ctx->cache->npaths, maxRecords);
+		for (i = 0; i < n; i++) {
+			const NVGpath* path = &ctx->cache->paths[i];
+			records[i].pathIndex = path->pathIndex;
+			records[i].subpathIndex = path->subpathIndex;
+			records[i].first = path->first;
+			records[i].count = path->count;
+			records[i].closed = path->closed;
+			records[i].winding = path->winding;
+			records[i].direction = path->direction;
+			records[i].fillRule = path->fillRule;
+			records[i].selfIntersect = path->selfIntersect;
+			records[i].degenerate = path->degenerate;
+		}
+	}
+
+	return ctx->cache->npaths;
+}
+
+NVGFillRuleDiff nvgFillRuleDiff(NVGcontext* ctx, float x, float y, float w, float h, int nx, int ny)
+{
+	NVGFillRuleDiff diff;
+	int ix, iy;
+
+	memset(&diff, 0, sizeof(diff));
+	nvg__flattenPaths(ctx);
+
+	nx = nvg__clampi(nx, 1, 1024);
+	ny = nvg__clampi(ny, 1, 1024);
+	diff.samples = nx * ny;
+	diff.firstDifference[0] = 0.0f;
+	diff.firstDifference[1] = 0.0f;
+
+	for (ix = 0; ix < nx; ix++) {
+		for (iy = 0; iy < ny; iy++) {
+			float sx = x + ((float)ix + 0.5f) * w / (float)nx;
+			float sy = y + ((float)iy + 0.5f) * h / (float)ny;
+			int nonzero = nvg__pathCacheContains(ctx->cache, sx, sy, NVG_NONZERO);
+			int evenOdd = nvg__pathCacheContains(ctx->cache, sx, sy, NVG_EVEN_ODD);
+			if (nonzero)
+				diff.nonzeroSamples++;
+			if (evenOdd)
+				diff.evenOddSamples++;
+			if (nonzero != evenOdd) {
+				if (diff.differentSamples == 0) {
+					diff.firstDifference[0] = sx;
+					diff.firstDifference[1] = sy;
+				}
+				diff.differentSamples++;
+			}
+		}
+	}
+
+	for (ix = 0; ix < ctx->cache->npaths; ix++) {
+		if (ctx->cache->paths[ix].selfIntersect)
+			diff.selfIntersectingSubpaths++;
+		if (ctx->cache->paths[ix].degenerate)
+			diff.degenerateSubpaths++;
+	}
+
+	return diff;
+}
+
+void nvgDebugDumpFillRuleDiff(NVGcontext* ctx, float x, float y, float w, float h, int nx, int ny)
+{
+	NVGFillRuleDiff diff = nvgFillRuleDiff(ctx, x, y, w, h, nx, ny);
+	int i;
+
+	printf("fill-rule records: %d sub-paths, rule=%s\n",
+		   ctx->cache->npaths,
+		   nvg__validFillRule(nvg__getState(ctx)->fillRule) == NVG_EVEN_ODD ? "even-odd" : "nonzero");
+	for (i = 0; i < ctx->cache->npaths; i++) {
+		const NVGpath* path = &ctx->cache->paths[i];
+		printf("  path %d sub-path %d: points=%d closed=%d winding=%s direction=%s rule=%s self-intersect=%d degenerate=%d\n",
+			   path->pathIndex, path->subpathIndex, path->count, path->closed,
+			   path->winding == NVG_CW ? "cw" : "ccw",
+			   path->direction == NVG_CW ? "cw" : (path->direction == NVG_CCW ? "ccw" : "none"),
+			   path->fillRule == NVG_EVEN_ODD ? "even-odd" : "nonzero",
+			   path->selfIntersect, path->degenerate);
+	}
+	printf("fill-rule diff: samples=%d nonzero=%d even-odd=%d different=%d self-intersecting=%d degenerate=%d",
+		   diff.samples, diff.nonzeroSamples, diff.evenOddSamples, diff.differentSamples,
+		   diff.selfIntersectingSubpaths, diff.degenerateSubpaths);
+	if (diff.differentSamples > 0)
+		printf(" first=(%.3f,%.3f)", diff.firstDifference[0], diff.firstDifference[1]);
+	printf("\n");
 }
 
 void nvgStroke(NVGcontext* ctx)

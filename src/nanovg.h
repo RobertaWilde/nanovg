@@ -71,6 +71,17 @@ enum NVGlineCap {
 	NVG_MITER,
 };
 
+enum NVGfillRule {
+	NVG_NONZERO = 0,		// A point is inside when its winding number is non-zero.
+	NVG_EVEN_ODD = 1,		// A point is inside when its crossing count is odd.
+	NVG_EVENODD = NVG_EVEN_ODD,
+	NVG_FILL_NONZERO = NVG_NONZERO,
+	NVG_FILL_EVEN_ODD = NVG_EVEN_ODD,
+	NVG_FILL_EVENODD = NVG_EVEN_ODD,
+	NVG_WINDING_NONZERO = NVG_NONZERO,
+	NVG_WINDING_EVEN_ODD = NVG_EVEN_ODD,
+};
+
 enum NVGalign {
 	// Horizontal align
 	NVG_ALIGN_LEFT 		= 1<<0,	// Default, align text horizontally to left.
@@ -449,9 +460,12 @@ void nvgResetScissor(NVGcontext* ctx);
 // to draw common shapes like rectangles and circles, and lower level step-by-step functions,
 // which allow to define a path curve by curve.
 //
-// NanoVG uses even-odd fill rule to draw the shapes. Solid shapes should have counter clockwise
-// winding and holes should have counter clockwise order. To specify winding of a path you can
-// call nvgPathWinding(). This is useful especially for the common shapes, which are drawn CCW.
+// NanoVG fills with the non-zero rule by default. Use nvgFillRule() to select non-zero or
+// even-odd filling explicitly. Solid shapes are normally wound counter clockwise. Under the
+// non-zero rule, holes should have the opposite winding; even-odd ignores direction. To
+// specify winding of a path you can call nvgPathWinding(). This is useful especially for the
+// common shapes, which are drawn CCW. The rule, sub-path winding and resolved direction are
+// normalized before fill geometry is generated and can be inspected with nvgPathRecords().
 //
 // Finally you can fill the path using current fill style by calling nvgFill(), and stroke it
 // with current stroke style by calling nvgStroke().
@@ -481,6 +495,18 @@ void nvgClosePath(NVGcontext* ctx);
 
 // Sets the current sub-path winding, see NVGwinding and NVGsolidity.
 void nvgPathWinding(NVGcontext* ctx, int dir);
+
+// Sets the fill rule used by nvgFill(), see NVGfillRule.
+// The rule is part of the saved/restored drawing state.
+void nvgFillRule(NVGcontext* ctx, int rule);
+void nvgSetFillRule(NVGcontext* ctx, int rule);
+
+// Returns the fill rule currently used by nvgFill().
+int nvgCurrentFillRule(NVGcontext* ctx);
+int nvgGetFillRule(NVGcontext* ctx);
+
+// Sets the fill rule and immediately fills the current path.
+void nvgFillWithRule(NVGcontext* ctx, int rule);
 
 // Creates new circle arc shaped sub-path. The arc center is at cx,cy, the arc radius is r,
 // and the arc is drawn from angle a0 to a1, and swept in direction dir (NVG_CCW, or NVG_CW).
@@ -654,8 +680,58 @@ struct NVGpath {
 	int nstroke;
 	int winding;
 	int convex;
+	int fillRule;
+	int direction;
+	int selfIntersect;
+	int degenerate;
+	int pathIndex;
+	int subpathIndex;
 };
 typedef struct NVGpath NVGpath;
+
+// A flattened sub-path record. pathIndex identifies the path started by
+// nvgBeginPath(), subpathIndex identifies the sub-path inside that path.
+// winding is the requested NVG_CCW/NVG_CW direction, while direction is the
+// resolved direction of the normalized points (0 for a zero-area sub-path).
+struct NVGpathRecord {
+	int pathIndex;
+	int subpathIndex;
+	int first;
+	int count;
+	int closed;
+	int winding;
+	int direction;
+	int fillRule;
+	int selfIntersect;
+	int degenerate;
+};
+typedef struct NVGpathRecord NVGpathRecord;
+
+// Returns the normalized sub-path records for the current path.
+// Returns the total number of sub-paths, even when records is NULL.
+int nvgPathRecords(NVGcontext* ctx, NVGpathRecord* records, int maxRecords);
+
+// Tests whether a point is inside the current path using the requested rule.
+// The path is flattened and normalized in the same way as nvgFill().
+int nvgFillRuleContains(NVGcontext* ctx, float x, float y, int rule);
+
+// Samples a rectangular area and reports differences between the non-zero and
+// even-odd fill results. This is intended for diagnostics and tests.
+struct NVGFillRuleDiff {
+	int samples;
+	int nonzeroSamples;
+	int evenOddSamples;
+	int differentSamples;
+	int selfIntersectingSubpaths;
+	int degenerateSubpaths;
+	float firstDifference[2];
+};
+typedef struct NVGFillRuleDiff NVGFillRuleDiff;
+
+NVGFillRuleDiff nvgFillRuleDiff(NVGcontext* ctx, float x, float y, float w, float h, int nx, int ny);
+
+// Prints path records and a non-zero/even-odd sample difference summary.
+void nvgDebugDumpFillRuleDiff(NVGcontext* ctx, float x, float y, float w, float h, int nx, int ny);
 
 struct NVGparams {
 	void* userPtr;
